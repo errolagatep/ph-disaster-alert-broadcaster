@@ -1,0 +1,546 @@
+{
+  "name": "PH Disaster Alert Broadcaster",
+  "nodes": [
+    {
+      "id": "2982d7a8-ab96-40aa-9364-8f909d322107",
+      "name": "Every 30 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 30
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "50d8434d-1c05-45df-8db0-1f1aa4883719",
+      "name": "HTTP: USGS Earthquakes",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        300,
+        -400
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://earthquake.usgs.gov/fdsnws/event/1/query",
+        "authentication": "none",
+        "sendQuery": true,
+        "specifyQuery": "keypair",
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "format",
+              "value": "geojson"
+            },
+            {
+              "name": "starttime",
+              "value": "={{ $now.minus(2, \"hours\").toISO() }}"
+            },
+            {
+              "name": "minmagnitude",
+              "value": "4.5"
+            },
+            {
+              "name": "minlatitude",
+              "value": "4"
+            },
+            {
+              "name": "maxlatitude",
+              "value": "22"
+            },
+            {
+              "name": "minlongitude",
+              "value": "115"
+            },
+            {
+              "name": "maxlongitude",
+              "value": "128"
+            }
+          ]
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "051cd98f-ad2e-4221-a834-086dcd56e910",
+      "name": "Code: Normalize Earthquakes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        600,
+        -400
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "\nconst MIN_MAGNITUDE = 4.5;\n\nfunction classifyEarthquake(mag) {\n  if (mag >= 6.0) return 'CRITICAL';\n  if (mag >= 5.0) return 'WARNING';\n  return 'ADVISORY';\n}\n\nconst input = $input.first().json;\nconst features = Array.isArray(input && input.features) ? input.features : [];\n\nconst results = [];\nfor (const feature of features) {\n  const props = feature.properties || {};\n  const mag = props.mag;\n  if (typeof mag !== 'number' || mag < MIN_MAGNITUDE) continue;\n\n  const severity = classifyEarthquake(mag);\n  const place = props.place || 'Philippines area';\n  const coords = (feature.geometry && feature.geometry.coordinates) || [];\n\n  results.push({\n    json: {\n      id: 'eq-' + feature.id,\n      type: 'EARTHQUAKE',\n      severity: severity,\n      headline: 'M' + mag.toFixed(1) + ' earthquake ' + place,\n      details: {\n        magnitude: mag,\n        place: place,\n        time: props.time,\n        depthKm: coords[2],\n        longitude: coords[0],\n        latitude: coords[1],\n        url: props.url,\n      },\n    },\n  });\n}\n\nreturn results;\n"
+      }
+    },
+    {
+      "id": "71769898-4e48-45ba-9cb7-fc6fd6481950",
+      "name": "Merge: Combine All Events",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        1200,
+        0
+      ],
+      "parameters": {
+        "mode": "append",
+        "numberInputs": 3
+      }
+    },
+    {
+      "id": "f7090dd2-fe9c-4a71-a521-dc5575b37cd9",
+      "name": "HTTP: GDACS RSS",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        300,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://www.gdacs.org/xml/rss.xml",
+        "authentication": "none",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text",
+              "outputPropertyName": "data"
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "35c02ccf-6a4d-4c82-bf58-06c8073f2697",
+      "name": "XML: Parse GDACS Feed",
+      "type": "n8n-nodes-base.xml",
+      "typeVersion": 1,
+      "position": [
+        600,
+        0
+      ],
+      "parameters": {
+        "mode": "xmlToJson",
+        "dataPropertyName": "data",
+        "options": {
+          "explicitArray": true
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "39b3556f-67ff-4f39-853a-37385e359276",
+      "name": "Code: Normalize GDACS",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "\nconst EVENT_TYPE_MAP = { TC: 'TYPHOON', FL: 'FLOOD', VO: 'VOLCANO', DR: 'DROUGHT' };\nconst ALLOWED_TYPES = Object.keys(EVENT_TYPE_MAP);\n\nfunction classifyGdacs(alertLevel) {\n  const level = (alertLevel || '').toLowerCase();\n  if (level === 'red') return 'CRITICAL';\n  if (level === 'orange') return 'WARNING';\n  return null;\n}\n\nconst parsed = $input.first().json;\nconst channelList = parsed && parsed.rss && parsed.rss.channel;\nconst channel = Array.isArray(channelList) ? channelList[0] : channelList;\nconst items = Array.isArray(channel && channel.item) ? channel.item : [];\n\nconst results = [];\nfor (const item of items) {\n  const eventType = item['gdacs:eventtype'] && item['gdacs:eventtype'][0];\n  const alertLevel = item['gdacs:alertlevel'] && item['gdacs:alertlevel'][0];\n  const country = (item['gdacs:country'] && item['gdacs:country'][0]) || '';\n  const eventId = item['gdacs:eventid'] && item['gdacs:eventid'][0];\n  const episodeId = item['gdacs:episodeid'] && item['gdacs:episodeid'][0];\n\n  if (!ALLOWED_TYPES.includes(eventType)) continue;\n  if (!country.includes('Philippines')) continue;\n\n  const severity = classifyGdacs(alertLevel);\n  if (!severity) continue;\n\n  const title = (item.title && item.title[0]) || (EVENT_TYPE_MAP[eventType] + ' event');\n\n  results.push({\n    json: {\n      id: 'gdacs-' + eventId + '-' + episodeId + '-' + alertLevel,\n      type: EVENT_TYPE_MAP[eventType],\n      severity: severity,\n      headline: title,\n      details: {\n        eventType: EVENT_TYPE_MAP[eventType],\n        alertLevel: alertLevel,\n        country: country,\n        description: item.description && item.description[0],\n        link: item.link && item.link[0],\n        pubDate: item.pubDate && item.pubDate[0],\n      },\n    },\n  });\n}\n\nreturn results;\n"
+      }
+    },
+    {
+      "id": "88a3da75-fc19-43c1-85f3-d83e91a0bca8",
+      "name": "City Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        300,
+        400
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "\nconst CITIES = [\n  { name: 'Metro Manila', lat: 14.60, lon: 120.98 },\n  { name: 'Cebu', lat: 10.32, lon: 123.90 },\n  { name: 'Davao', lat: 7.07, lon: 125.61 },\n  { name: 'Baguio', lat: 16.41, lon: 120.60 },\n  { name: 'Tacloban', lat: 11.24, lon: 125.00 },\n];\n\nreturn [\n  {\n    json: {\n      cities: CITIES,\n      latString: CITIES.map(function (c) { return c.lat; }).join(','),\n      lonString: CITIES.map(function (c) { return c.lon; }).join(','),\n    },\n  },\n];\n"
+      }
+    },
+    {
+      "id": "4acb94ff-c89e-432e-9521-3bd53295ea67",
+      "name": "HTTP: Open-Meteo Forecast",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        600,
+        400
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.open-meteo.com/v1/forecast",
+        "authentication": "none",
+        "sendQuery": true,
+        "specifyQuery": "keypair",
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "latitude",
+              "value": "={{ $json.latString }}"
+            },
+            {
+              "name": "longitude",
+              "value": "={{ $json.lonString }}"
+            },
+            {
+              "name": "hourly",
+              "value": "precipitation,wind_gusts_10m,weather_code"
+            },
+            {
+              "name": "forecast_hours",
+              "value": "6"
+            },
+            {
+              "name": "timezone",
+              "value": "Asia/Manila"
+            }
+          ]
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "1685c2b5-2b80-46e9-9b4b-e6f43a3dd1b2",
+      "name": "Code: Normalize Weather",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        400
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "\nconst RAIN_CRITICAL = 30;\nconst RAIN_WARNING = 15;\nconst WIND_CRITICAL = 90;\nconst WIND_WARNING = 60;\n\nfunction classifyWeather(maxRain, maxWind) {\n  if (maxRain >= RAIN_CRITICAL || maxWind >= WIND_CRITICAL) return 'CRITICAL';\n  if (maxRain >= RAIN_WARNING || maxWind >= WIND_WARNING) return 'WARNING';\n  return null;\n}\n\nconst cities = ($('City Config').first().json.cities) || [];\n\nlet forecastItems = $input.all();\nif (forecastItems.length === 1 && Array.isArray(forecastItems[0].json)) {\n  forecastItems = forecastItems[0].json.map(function (f) { return { json: f }; });\n}\n\nconst todayManila = $now.setZone('Asia/Manila').toFormat('yyyy-LL-dd');\n\nconst results = [];\nfor (let i = 0; i < forecastItems.length; i++) {\n  const forecast = forecastItems[i].json;\n  const city = cities[i];\n  if (!city) continue;\n\n  const hourly = forecast && forecast.hourly;\n  const precipitation = Array.isArray(hourly && hourly.precipitation) ? hourly.precipitation : [];\n  const windGusts = Array.isArray(hourly && hourly.wind_gusts_10m) ? hourly.wind_gusts_10m : [];\n\n  const maxRain = precipitation.length ? Math.max.apply(null, precipitation) : 0;\n  const maxWind = windGusts.length ? Math.max.apply(null, windGusts) : 0;\n\n  const severity = classifyWeather(maxRain, maxWind);\n  if (!severity) continue;\n\n  const isRainTrigger = maxRain >= RAIN_WARNING;\n  const headline = isRainTrigger\n    ? city.name + ': heavy rainfall up to ' + maxRain.toFixed(0) + ' mm/h expected in next 6h'\n    : city.name + ': strong wind gusts up to ' + maxWind.toFixed(0) + ' km/h expected in next 6h';\n\n  results.push({\n    json: {\n      id: 'wx-' + city.name.replace(/\\s+/g, '') + '-' + severity + '-' + todayManila,\n      type: 'SEVERE_WEATHER',\n      severity: severity,\n      headline: headline,\n      details: {\n        city: city.name,\n        maxRainfallMmPerHour: maxRain,\n        maxWindGustKmh: maxWind,\n        forecastHours: 6,\n      },\n    },\n  });\n}\n\nreturn results;\n"
+      }
+    },
+    {
+      "id": "fbfdbf49-1266-484f-87de-04305a195cfc",
+      "name": "Code: Dedupe & Gate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1500,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "\nconst STALE_MS = 48 * 60 * 60 * 1000;\n\nconst staticData = $getWorkflowStaticData('global');\nif (!staticData.sentAlerts) staticData.sentAlerts = {};\n\nconst now = Date.now();\n\nfor (const id of Object.keys(staticData.sentAlerts)) {\n  if (now - staticData.sentAlerts[id] > STALE_MS) {\n    delete staticData.sentAlerts[id];\n  }\n}\n\nconst SEVERITY_ORDER = { CRITICAL: 0, WARNING: 1, ADVISORY: 2 };\n\nconst newEvents = [];\nfor (const item of $input.all()) {\n  const event = item.json;\n  if (!event || !event.id) continue;\n  if (event.severity === 'ADVISORY') continue;\n  if (staticData.sentAlerts[event.id]) continue;\n\n  staticData.sentAlerts[event.id] = now;\n  newEvents.push(event);\n}\n\nnewEvents.sort(function (a, b) {\n  const orderA = SEVERITY_ORDER[a.severity] === undefined ? 9 : SEVERITY_ORDER[a.severity];\n  const orderB = SEVERITY_ORDER[b.severity] === undefined ? 9 : SEVERITY_ORDER[b.severity];\n  return orderA - orderB;\n});\n\nreturn newEvents.map(function (event) { return { json: event }; });\n"
+      }
+    },
+    {
+      "id": "62be28d5-b3a7-4570-b71f-9b527635f461",
+      "name": "Build OpenAI Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1800,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "\nconst OPENAI_MODEL = 'gpt-5.4-mini';\n\nconst events = $input.all().map(function (item) { return item.json; });\n\nconst instructions = [\n  'You are writing ONE Telegram disaster alert for the Philippines from the JSON event list below.',\n  'Rules:',\n  '- Plain English with natural Filipino terms mixed in (e.g. \"bagyo\", \"pag-ingat\").',\n  '- List the most severe event first.',\n  '- Prefix each event with 🚨 if severity is CRITICAL, or ⚠ if WARNING.',\n  '- Give exactly one concrete safety action per event.',\n  '- Keep the entire message under 180 words.',\n  '- Do NOT use markdown headers or bold titles - plain conversational text only.',\n  '',\n  'Events (JSON):',\n  JSON.stringify(events, null, 2),\n].join('\\n');\n\nreturn [\n  {\n    json: {\n      model: OPENAI_MODEL,\n      prompt: instructions,\n      events: events,\n    },\n  },\n];\n"
+      }
+    },
+    {
+      "id": "aec687bf-30c0-4702-a363-ffb2b07fda1d",
+      "name": "HTTP: OpenAI Chat Completion",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        2100,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "openAiApi",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ { \"model\": $json.model, \"messages\": [ { \"role\": \"user\", \"content\": $json.prompt } ], \"temperature\": 0.3, \"max_completion_tokens\": 600 } }}"
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "ca8d425d-f91d-47db-946a-9d8082795e2f",
+      "name": "Code: Compose Final Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2400,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "\nconst openAiResponse = $input.first().json;\nconst events = ($('Build OpenAI Prompt').first().json.events) || [];\n\nfunction severityEmoji(severity) {\n  return severity === 'CRITICAL' ? '🚨' : '⚠';\n}\n\nlet body = openAiResponse\n  && openAiResponse.choices\n  && openAiResponse.choices[0]\n  && openAiResponse.choices[0].message\n  && openAiResponse.choices[0].message.content;\n\nif (body) body = body.trim();\n\nif (!body) {\n  body = events.map(function (e) { return severityEmoji(e.severity) + ' ' + e.headline; }).join('\\n');\n}\n\nconst hasCritical = events.some(function (e) { return e.severity === 'CRITICAL'; });\nconst header = hasCritical ? '🚨 PH DISASTER ALERT 🚨' : '⚠ PH Hazard Advisory';\n\nconst timestamp = $now.setZone('Asia/Manila').toFormat('MMMM d, yyyy, h:mm a') + ' PHT';\n\nconst finalMessage = header + '\\n\\n' + body + '\\n\\n' + timestamp;\n\nreturn [{ json: { finalMessage: finalMessage } }];\n"
+      }
+    },
+    {
+      "id": "c621fde4-b9fd-43e9-9598-62111f3aa882",
+      "name": "Telegram: Send Alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2700,
+        0
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "YOUR_CHAT_ID",
+        "text": "={{ $json.finalMessage }}"
+      }
+    },
+    {
+      "id": "55598396-ba40-48c8-95b5-793b67dca07f",
+      "name": "Sticky Note 80dd4dd1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        250,
+        350
+      ],
+      "parameters": {
+        "content": "## Edit cities here\nAdd or remove Philippine cities and coordinates used by the weather forecast branch.",
+        "width": 300,
+        "height": 200
+      }
+    },
+    {
+      "id": "3ff441ed-84a6-4dd0-be09-b8e431848de5",
+      "name": "Sticky Note b3a88989",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        550,
+        -450
+      ],
+      "parameters": {
+        "content": "## Severity thresholds\nEarthquake magnitude, rainfall (mm/h) and wind gust (km/h) cutoffs are constants at the top of the Normalize Earthquakes and Normalize Weather Code nodes.",
+        "width": 600,
+        "height": 1000
+      }
+    },
+    {
+      "id": "83b54a76-5bb2-41b7-94c6-51480f5f1355",
+      "name": "Sticky Note 644544a2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1750,
+        -50
+      ],
+      "parameters": {
+        "content": "## Swap the OpenAI model here\nChange OPENAI_MODEL at the top of this Code node, e.g. to \"gpt-5.4-nano\" for lowest cost.",
+        "width": 300,
+        "height": 200
+      }
+    },
+    {
+      "id": "42cf24ad-3977-4690-ae76-3450c440e0b5",
+      "name": "Sticky Note ea80a4ff",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2650,
+        -50
+      ],
+      "parameters": {
+        "content": "## Set your Telegram chat ID\nReplace YOUR_CHAT_ID with your channel or group chat ID.",
+        "width": 300,
+        "height": 200
+      }
+    }
+  ],
+  "connections": {
+    "Every 30 Minutes": {
+      "main": [
+        [
+          {
+            "node": "HTTP: USGS Earthquakes",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "HTTP: GDACS RSS",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "City Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP: USGS Earthquakes": {
+      "main": [
+        [
+          {
+            "node": "Code: Normalize Earthquakes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Normalize Earthquakes": {
+      "main": [
+        [
+          {
+            "node": "Merge: Combine All Events",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge: Combine All Events": {
+      "main": [
+        [
+          {
+            "node": "Code: Dedupe & Gate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP: GDACS RSS": {
+      "main": [
+        [
+          {
+            "node": "XML: Parse GDACS Feed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "XML: Parse GDACS Feed": {
+      "main": [
+        [
+          {
+            "node": "Code: Normalize GDACS",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Normalize GDACS": {
+      "main": [
+        [
+          {
+            "node": "Merge: Combine All Events",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "City Config": {
+      "main": [
+        [
+          {
+            "node": "HTTP: Open-Meteo Forecast",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP: Open-Meteo Forecast": {
+      "main": [
+        [
+          {
+            "node": "Code: Normalize Weather",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Normalize Weather": {
+      "main": [
+        [
+          {
+            "node": "Merge: Combine All Events",
+            "type": "main",
+            "index": 2
+          }
+        ]
+      ]
+    },
+    "Code: Dedupe & Gate": {
+      "main": [
+        [
+          {
+            "node": "Build OpenAI Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build OpenAI Prompt": {
+      "main": [
+        [
+          {
+            "node": "HTTP: OpenAI Chat Completion",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP: OpenAI Chat Completion": {
+      "main": [
+        [
+          {
+            "node": "Code: Compose Final Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Compose Final Message": {
+      "main": [
+        [
+          {
+            "node": "Telegram: Send Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "pinData": {}
+}
